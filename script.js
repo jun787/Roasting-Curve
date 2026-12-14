@@ -3,125 +3,147 @@ const statusEl = document.getElementById('status');
 const metaEl = document.getElementById('meta');
 const chartCanvas = document.getElementById('curve');
 const chartContainer = document.getElementById('curve-wrap');
-const previewImg = document.getElementById('png-preview');
+const windowInput = document.getElementById('ror-window');
 const phaseTextEl = document.getElementById('phase-text');
 const dropTextEl = document.getElementById('drop-text');
 const downloadBtn = document.getElementById('download');
 const shareBtn = document.getElementById('share');
 let plotState = null;
-let isDragging = false;
 let tooltipEl = null;
-let interactionsBound = false;
 let activePointerId = null;
-let visualViewportBound = false;
-let cleanupVisualViewportScale = null;
-
-let currentBlobUrl = null;
-let currentChartTitle = 'roast-curve';
+let currentChart = null;
 let lastPngBlob = null;
-let lastFileBaseName = 'roast-curve';
+let revision = 0;
+let windowTimer;
+const storageKey = 'roast.rorWindowSeconds';
 
 ensureEnvironment();
 setupPointerInteractions();
 setupVisualViewportScale();
-if (document.body) {
-  document.body.style.backgroundColor = '#0f172a';
+
+function validWindow(seconds) {
+  return Number.isInteger(seconds) && seconds >= Number(windowInput.min) && seconds <= Number(windowInput.max);
 }
 
-fileInput.addEventListener('change', async (event) => {
-  ensureEnvironment();
-  const [file] = event.target.files || [];
-  if (!file) return;
+let windowSeconds = windowInput.valueAsNumber;
+try {
+  const saved = Number(localStorage.getItem(storageKey));
+  if (validWindow(saved)) windowSeconds = saved;
+} catch {
+  // 瀏覽器停用儲存時仍可在本頁調整。
+}
+windowInput.value = windowSeconds;
 
-  currentChartTitle = sanitizeTitle(file.name);
-  lastFileBaseName = currentChartTitle || 'roast-curve';
+function applyWindow() {
+  clearTimeout(windowTimer);
+  const seconds = windowInput.valueAsNumber;
+  if (!validWindow(seconds)) {
+    windowInput.value = windowSeconds;
+    return;
+  }
+  if (seconds === windowSeconds) return;
+  windowSeconds = seconds;
+  try {
+    localStorage.setItem(storageKey, String(seconds));
+  } catch {
+    // 儲存失敗不影響本次繪圖。
+  }
+  if (currentChart) redraw();
+}
 
-  updateStatus(`處理檔案：${file.name}…`);
-  metaEl.textContent = '';
-  phaseTextEl.textContent = '';
-  dropTextEl.textContent = '';
-  downloadBtn.disabled = true;
-  shareBtn.disabled = true;
-  previewImg.removeAttribute('src');
+windowInput.addEventListener('input', () => {
+  clearTimeout(windowTimer);
+  if (validWindow(windowInput.valueAsNumber)) {
+    windowTimer = setTimeout(applyWindow, 200);
+  }
+});
+windowInput.addEventListener('blur', applyWindow);
+
+function resetExport() {
   lastPngBlob = null;
+  downloadBtn.disabled = shareBtn.disabled = true;
+  clearInteraction();
+  plotState = null;
+  return ++revision;
+}
+
+fileInput.addEventListener('change', async () => {
+  const [file] = fileInput.files;
+  if (!file) return;
+  const id = resetExport();
+  currentChart = null;
+  chartCanvas.getContext('2d').clearRect(0, 0, chartCanvas.width, chartCanvas.height);
+  updateStatus('處理檔案：' + file.name + '…');
+  metaEl.textContent = phaseTextEl.textContent = dropTextEl.textContent = '';
 
   try {
     const csvText = await readTextFromFile(file);
-    const parsed = parseCsv(csvText);
-    const prepared = prepareSeries(parsed);
-    renderMeta(prepared, parsed.headers);
-    phaseTextEl.textContent = prepared.phases.display;
-    dropTextEl.textContent = prepared.phases.dropText;
-
-    const { blob, url } = await renderPng(prepared, currentChartTitle);
-    lastPngBlob = blob;
-    setupPointerInteractions();
-    setPreview(url);
-    downloadBtn.disabled = false;
-    shareBtn.disabled = false;
-    updateStatus('PNG 已產生，可預覽與下載。');
+    if (id !== revision) return;
+    currentChart = prepareSeries(parseCsv(csvText));
+    currentChart.title = sanitizeTitle(file.name);
+    const { samples, totalTime, phases } = currentChart;
+    if (totalTime < 30 || samples.length < 30) metaEl.textContent = '警告：資料時間軸可能解析異常';
+    phaseTextEl.textContent = phases.display;
+    dropTextEl.textContent = phases.dropText;
+    redraw();
   } catch (error) {
-    console.error(error);
-    updateStatus(error.message || '無法讀取烘焙資料。');
+    if (id === revision) updateStatus(error.message || '無法讀取烘焙資料。');
   }
 });
 
-downloadBtn.addEventListener('click', () => {
-  downloadCurrentPng();
-});
-
-shareBtn.addEventListener('click', async () => {
-  if (!currentBlobUrl || !lastPngBlob) return;
-  const fileName = `${lastFileBaseName || 'roast-curve'}.png`;
-  const file = new File([lastPngBlob], fileName, { type: 'image/png' });
-  const shareData = { files: [file] };
-  const canNativeShare =
-    typeof navigator !== 'undefined' &&
-    navigator.canShare &&
-    navigator.share &&
-    navigator.canShare(shareData);
-
-  if (canNativeShare) {
-    try {
-      await navigator.share(shareData);
-      updateStatus('已分享圖片。');
-      return;
-    } catch (err) {
-      if (err?.name === 'AbortError') {
-        updateStatus('已取消分享');
-        return;
-      }
-      console.error(err);
-      updateStatus('無法分享，改用下載。');
-    }
-  }
-
-  downloadCurrentPng();
-});
-
-function setPreview(url) {
-  if (currentBlobUrl && currentBlobUrl.startsWith('blob:')) {
-    URL.revokeObjectURL(currentBlobUrl);
-  }
-  currentBlobUrl = url;
-  previewImg.src = url;
-  if (previewImg) previewImg.style.pointerEvents = 'none';
-  if (chartCanvas) {
-    chartCanvas.style.pointerEvents = 'auto';
-    chartCanvas.style.touchAction = 'none';
+async function redraw() {
+  const id = resetExport();
+  updateStatus('正在繪製曲線…');
+  try {
+    const blob = await renderPng(currentChart, windowSeconds);
+    // 舊圖的非同步編碼可能比新圖更晚完成。
+    if (id !== revision) return;
+    lastPngBlob = blob;
+    downloadBtn.disabled = shareBtn.disabled = false;
+    updateStatus('PNG 已產生，可下載或分享。');
+  } catch (error) {
+    if (id === revision) updateStatus(error.message || '無法產生 PNG。');
   }
 }
+
+downloadBtn.addEventListener('click', downloadCurrentPng);
+
+shareBtn.addEventListener('click', async () => {
+  if (!lastPngBlob) return;
+  const id = revision;
+  try {
+    if (navigator.share && navigator.canShare) {
+      const file = new File([lastPngBlob], currentChart.title + '.png', { type: 'image/png' });
+      const data = { files: [file] };
+      if (navigator.canShare(data)) {
+        await navigator.share(data);
+        if (id === revision) updateStatus('已分享圖片。');
+        return;
+      }
+    }
+  } catch (err) {
+    if (id !== revision) return;
+    if (err.name === 'AbortError') {
+      updateStatus('已取消分享');
+      return;
+    }
+    updateStatus('無法分享，改用下載。');
+  }
+  downloadCurrentPng();
+});
 
 function updateStatus(message) {
   statusEl.textContent = message;
 }
 
 function downloadCurrentPng() {
-  if (!currentBlobUrl) return;
+  if (!lastPngBlob) return;
   const link = document.createElement('a');
-  link.href = currentBlobUrl;
-  link.download = `${lastFileBaseName || 'roast-curve'}.png`;
+  const url = URL.createObjectURL(lastPngBlob);
+  link.href = url;
+  link.download = `${currentChart.title}.png`;
   link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 function ensureEnvironment() {
@@ -134,7 +156,7 @@ function ensureEnvironment() {
   if (!metaEl) missing.push('找不到 #meta');
   if (!chartCanvas) missing.push('找不到 #curve');
   if (!chartContainer) missing.push('找不到 #curve-wrap');
-  if (!previewImg) missing.push('找不到 #png-preview');
+  if (!windowInput) missing.push('找不到 #ror-window');
   if (!downloadBtn) missing.push('找不到 #download 按鈕');
   if (!shareBtn) missing.push('找不到 #share 按鈕');
   if (!window.Papa) missing.push('缺少 Papa Parse');
@@ -216,45 +238,15 @@ function parseCsv(csvText) {
 
     const score = stats.uniqueCount + stats.range + stats.positiveDtRatio * 100;
     if (!best || score > best.score) {
-      best = { headers: candidateHeaders, rows: body, mapping, stats, headerRowIndex: i, score };
+      best = { rows: body, mapping, score };
     }
   }
 
-  if (best) {
-    return {
-      headers: best.headers,
-      rows: best.rows,
-      mapping: best.mapping,
-      headerRowIndex: best.headerRowIndex,
-      timeHeaderName: best.headers[best.mapping.time],
-      btHeaderName: best.headers[best.mapping.bt],
-      timeUniqueCount: best.stats.uniqueCount,
-      timeRange: best.stats.range,
-      positiveDtRatio: best.stats.positiveDtRatio,
-    };
-  }
-
-  const headers = trimmedRows[0];
-  const body = trimmedRows.slice(1);
-  const mapping = buildMapping(headers);
-  const fallbackStats = evaluateTimeColumn(body, mapping.time, 80);
-  return {
-    headers,
-    rows: body,
-    mapping,
-    headerRowIndex: 0,
-    timeHeaderName: headers[mapping.time],
-    btHeaderName: headers[mapping.bt],
-    timeUniqueCount: fallbackStats.uniqueCount,
-    timeRange: fallbackStats.range,
-    positiveDtRatio: fallbackStats.positiveDtRatio,
-  };
+  if (best) return { rows: best.rows, mapping: best.mapping };
+  return { rows: trimmedRows.slice(1), mapping: buildMapping(trimmedRows[0]) };
 }
 
 function evaluateTimeColumn(rows, timeIndex, maxSamples) {
-  if (timeIndex === undefined) {
-    return { finiteCount: 0, uniqueCount: 0, range: 0, positiveDtRatio: 0 };
-  }
   const sampleRows = rows.slice(0, maxSamples);
   const times = sampleRows.map((row) => parseTime(row[timeIndex]));
   const finiteTimes = times.filter(Number.isFinite);
@@ -290,35 +282,25 @@ function normalizeKey(text) {
 }
 
 function buildMapping(headers) {
-  const normalized = headers.map((header, index) => ({
-    header,
-    index,
-    key: normalizeKey(header),
-  }));
-
+  const normalized = headers.map(normalizeKey);
   const timeCandidates = ['time', 'timesec', 'sec', 'seconds', '時間', '時刻'];
-  const timeBlacklist = ['totaltime', 'roastingtotaltime', 'roasttime'];
   const btBlacklist = ['loadbean', 'outbean'];
 
-  const findTime = () => {
-    const match = normalized.find(({ key }) => timeCandidates.includes(key) && !timeBlacklist.some((bad) => key.includes(bad)));
-    return match?.index;
+  const find = (matches) => {
+    const index = normalized.findIndex(matches);
+    return index < 0 ? undefined : index;
   };
-
-  const find = (keywords, blacklist = []) => {
-    const match = normalized.find(
-      ({ key }) => keywords.some((word) => key.includes(word)) && !blacklist.some((bad) => key.includes(bad))
-    );
-    return match?.index;
-  };
+  const column = (keywords, blacklist = []) => find((key) =>
+    keywords.some((word) => key.includes(word)) && !blacklist.some((bad) => key.includes(bad))
+  );
 
   return {
-    time: findTime(),
-    bt: find(['beantemp', 'bt', '豆溫', 'beantemperature'], btBlacklist),
-    et: find(['exhaust', 'et', '環境', '排氣', 'exhausttemp']),
-    power: find(['power', '火力', 'heater']),
-    fan: find(['fan', '風門', 'air']),
-    event: find(['event', '模式', 'roastmode', '事件']),
+    time: find((key) => timeCandidates.includes(key)),
+    bt: column(['beantemp', 'bt', '豆溫'], btBlacklist),
+    et: column(['exhaust', 'et', '環境', '排氣']),
+    power: column(['power', '火力', 'heater']),
+    fan: column(['fan', '風門', 'air']),
+    event: column(['event', '模式', 'roastmode', '事件']),
   };
 }
 
@@ -388,22 +370,26 @@ function normalizeControlLevels(values, maxLevel) {
   });
 }
 
-function prepareSeries({ headers, rows, mapping: initialMapping, headerRowIndex, timeHeaderName, btHeaderName, timeUniqueCount, timeRange, positiveDtRatio }) {
-  const mapping = initialMapping || buildMapping(headers);
+function prepareSeries({ rows, mapping }) {
   if (mapping.time === undefined || mapping.bt === undefined) {
     throw new Error('CSV 必須至少包含時間與豆溫欄位。');
   }
 
+  let invalidTime = false;
   const records = rows
     .map((row) => ({
       rawTime: row[mapping.time],
-      bt: mapping.bt !== undefined ? parseNumber(row[mapping.bt]) : NaN,
+      bt: parseNumber(row[mapping.bt]),
       et: mapping.et !== undefined ? parseNumber(row[mapping.et]) : NaN,
       power: mapping.power !== undefined ? parseNumber(row[mapping.power]) : NaN,
       fan: mapping.fan !== undefined ? parseNumber(row[mapping.fan]) : NaN,
       event: mapping.event !== undefined ? String(row[mapping.event] ?? '').trim() : '',
     }))
-    .filter((row) => row.rawTime !== undefined && String(row.rawTime).trim() !== '');
+    .filter((row) => {
+      if (String(row.rawTime ?? '').trim()) return true;
+      if (isPhaseEvent(row.event)) invalidTime = true;
+      return false;
+    });
 
   const timeSec = records.map((r) => parseTime(r.rawTime));
   const finiteTimes = timeSec.filter(Number.isFinite);
@@ -417,42 +403,32 @@ function prepareSeries({ headers, rows, mapping: initialMapping, headerRowIndex,
     if (!Number.isFinite(t)) continue;
     if (Number.isFinite(lastFinite)) {
       const dt = t - lastFinite;
+      if (dt < 0) invalidTime = true;
       if (dt > 0) positiveDt.push(dt);
     }
     lastFinite = t;
   }
   const medianDt = positiveDt.length ? percentile(positiveDt, 0.5) : NaN;
-  const maxTime = finiteTimes.length ? Math.max(...finiteTimes) : NaN;
+  const maxTime = Math.max(...finiteTimes);
   const looksMinute = Number.isFinite(medianDt) && Number.isFinite(maxTime) && medianDt < 0.2 && maxTime < 60;
-  const timeUnit = looksMinute ? 'min->sec' : 'sec';
   const adjustedTimeSec = looksMinute ? timeSec.map((t) => (Number.isFinite(t) ? t * 60 : t)) : timeSec;
-  const adjustedFiniteTimes = adjustedTimeSec.filter(Number.isFinite);
-
-  const btRaw = records.map((r) => r.bt);
-  const etRaw = records.map((r) => r.et);
-  const powerRaw = records.map((r) => r.power);
-  const fanRaw = records.map((r) => r.fan);
-
-  const bt = forwardFill(btRaw, 0);
-  const et = forwardFill(etRaw, 0);
-  const powerLevels = normalizeControlLevels(forwardFill(powerRaw, 0), 10);
-  const fanLevels = normalizeControlLevels(forwardFill(fanRaw, 0), 15);
+  const bt = forwardFill(records.map((r) => r.bt), 0);
+  const et = forwardFill(records.map((r) => r.et), 0);
+  const powerLevels = normalizeControlLevels(forwardFill(records.map((r) => r.power), 0), 10);
+  const fanLevels = normalizeControlLevels(forwardFill(records.map((r) => r.fan), 0), 15);
 
   const chargeIndex = records.findIndex((r) => /charge/i.test(r.event));
-  const chargeTime = Number.isFinite(adjustedTimeSec[chargeIndex]) ? adjustedTimeSec[chargeIndex] : NaN;
-  let baseTime = Number.isFinite(chargeTime) ? chargeTime : adjustedFiniteTimes[0];
-  if (!Number.isFinite(baseTime)) {
-    throw new Error('無法決定時間基準點。');
-  }
-
-  const times = adjustedTimeSec.map((t) => {
-    if (!Number.isFinite(t)) return NaN;
+  const chargeTime = adjustedTimeSec[chargeIndex];
+  const baseTime = Number.isFinite(chargeTime) ? chargeTime : adjustedTimeSec.find(Number.isFinite);
+  const times = adjustedTimeSec.map((t, i) => {
+    if (isPhaseEvent(records[i].event) && (!Number.isFinite(t) || t <= baseTime)) invalidTime = true;
     return Math.max(0, t - baseTime);
   });
 
   const samples = times.map((t, idx) => ({
     t,
     bt: bt[idx],
+    validBt: adjustedTimeSec[idx] >= baseTime && Number.isFinite(records[idx].bt),
     et: et[idx],
     power: powerLevels[idx],
     fan: fanLevels[idx],
@@ -464,53 +440,21 @@ function prepareSeries({ headers, rows, mapping: initialMapping, headerRowIndex,
     throw new Error('CSV 中沒有可用的資料點。');
   }
 
-  const ror = computeRoR(sorted);
-  const positiveRoR = ror.filter((v) => Number.isFinite(v) && v > 0 && v < 200);
-  let maxPositiveRoR = positiveRoR.length ? Math.max(...positiveRoR) : NaN;
-  if (!Number.isFinite(maxPositiveRoR) || maxPositiveRoR <= 0) {
-    maxPositiveRoR = 25;
-  }
-  maxPositiveRoR = clamp(maxPositiveRoR, 1, 80);
+  const { events, tpIndex } = extractEvents(sorted);
+  const phases = buildPhases(sorted, events, invalidTime);
+  return { samples: sorted, events, tpIndex, phases, totalTime: sorted.at(-1).t };
+}
+
+function getAxisLimits(ror) {
+  const positiveRoR = ror.filter((v) => v > 0 && v < 200);
+  const maxPositiveRoR = clamp(positiveRoR.length ? Math.max(...positiveRoR) : 25, 1, 80);
   const rightMax = clamp(Math.floor(maxPositiveRoR) + 5, 10, 60);
   const tempMax = rightMax * 10;
 
-  const events = extractEvents(sorted);
-  const tpEvent = detectTP(sorted);
-  const hasTp = events.some((e) => e.label === 'TP');
-  if (tpEvent && !hasTp) {
-    events.push(tpEvent);
-    events.sort((a, b) => a.t - b.t);
-  }
-  const phases = buildPhases(sorted, events);
-
-  return {
-    headers,
-    samples: sorted,
-    ror,
-    rightMax,
-    tempMax,
-    events,
-    phases,
-    maxPositiveRoR,
-    timeUnit,
-    medianDt,
-    maxTime,
-    totalRecords: records.length,
-    totalTime: sorted[sorted.length - 1].t,
-    baseTime,
-    firstTime: sorted[0].t,
-    lastTime: sorted[sorted.length - 1].t,
-    sampleCount: sorted.length,
-    headerRowIndex,
-    timeHeaderName: timeHeaderName ?? headers[mapping.time],
-    btHeaderName: btHeaderName ?? headers[mapping.bt],
-    timeUniqueCount,
-    timeRange,
-    positiveDtRatio,
-  };
+  return { rightMax, tempMax };
 }
 
-function computeRoR(samples) {
+function computeRoR(samples, tpIndex, seconds) {
   const btForRor = samples.map((s) => s.bt);
   const firstEventLabel = `${samples[0]?.event ?? ''}`.trim().toUpperCase();
   const firstDt = (samples[1]?.t ?? NaN) - (samples[0]?.t ?? NaN);
@@ -543,7 +487,7 @@ function computeRoR(samples) {
     sumTT += t * t;
     sumTBt += t * bt;
 
-    while (start <= i && samples[start].t < t - 30) {
+    while (start <= i && samples[start].t < t - seconds) {
       const oldT = samples[start].t;
       const oldBt = btForRor[start];
       sumT -= oldT;
@@ -564,215 +508,66 @@ function computeRoR(samples) {
 
     const slopePerSec = numerator / denominator;
     const slopePerMin = slopePerSec * 60;
-    ror[i] = slopePerMin;
+    if (i > tpIndex && slopePerMin >= 0) ror[i] = slopePerMin;
   }
-
-  const tpSearchLimit = samples.findIndex((s) => Number.isFinite(s.t) && s.t > 180);
-  const tpSearchEnd = tpSearchLimit === -1 ? samples.length : tpSearchLimit;
-  let tpIdx = -1;
-  let minBt = Infinity;
-  for (let i = 0; i < tpSearchEnd; i++) {
-    const bt = samples[i]?.bt;
-    if (!Number.isFinite(bt)) continue;
-    if (bt < minBt) {
-      minBt = bt;
-      tpIdx = i;
-    }
-  }
-
-  // RoR 顯示起點必須以 TP（BT 最低點）為準，避免開頭噪訊/延遲造成「先轉正」誤判。
-  if (tpIdx >= 0) {
-    for (let i = 0; i <= tpIdx; i++) {
-      ror[i] = null;
-    }
-  }
-
-  for (let i = tpIdx + 1; i < ror.length; i++) {
-    if (Number.isFinite(ror[i]) && ror[i] < 0) {
-      ror[i] = null;
-    }
-  }
-
   return ror;
 }
 
-function detectTP(samples) {
-  if (!samples.length) return null;
-  const startIdx = samples.findIndex((s) => Number.isFinite(s.t) && s.t >= 20);
-  let bestIdx = -1;
-  let bestBt = Infinity;
-  const searchFrom = startIdx === -1 ? 0 : startIdx;
+const yellowPattern = /\bYELLOW\b/i;
+const crackPattern = /\b1st\s+CRACK\b/i;
 
-  for (let i = searchFrom; i < samples.length; i++) {
-    const { bt } = samples[i];
-    if (!Number.isFinite(bt)) continue;
-    if (bt < bestBt) {
-      bestBt = bt;
-      bestIdx = i;
-    }
-  }
-
-  if (bestIdx === -1 && searchFrom > 0) {
-    for (let i = 0; i < searchFrom; i++) {
-      const { bt } = samples[i];
-      if (!Number.isFinite(bt)) continue;
-      if (bt < bestBt) {
-        bestBt = bt;
-        bestIdx = i;
-      }
-    }
-  }
-
-  if (bestIdx === -1) return null;
-  return { idx: bestIdx, t: samples[bestIdx].t, bt: samples[bestIdx].bt, label: 'TP' };
+function isPhaseEvent(event) {
+  return yellowPattern.test(event) || crackPattern.test(event);
 }
 
 function extractEvents(samples) {
-  const deduped = new Map();
-  samples
-    .map((s, idx) => {
-      const label = s.event.toUpperCase();
-      if (label.includes('YELLOW')) return { idx, t: s.t, bt: s.bt, label: 'YELLOW' };
-      if (label.includes('1ST')) return { idx, t: s.t, bt: s.bt, label: '1st CRACK' };
-      return null;
-    })
-    .filter(Boolean)
-    .forEach((event) => {
-      const existing = deduped.get(event.label);
-      if (!existing || event.t >= existing.t) {
-        deduped.set(event.label, event);
-      }
-    });
-
-  return [...deduped.values()].sort((a, b) => a.t - b.t);
+  let tpIndex = -1;
+  let lowest = -1;
+  let yellow = -1;
+  let crack = -1;
+  samples.forEach(({ t, bt, validBt, event }, i) => {
+    if (validBt) {
+      if (/\bT\.POINT\b/i.test(event)) tpIndex = i;
+      if (t <= 180 && (lowest < 0 || bt < samples[lowest].bt)) lowest = i;
+    }
+    if (yellowPattern.test(event)) yellow = i;
+    if (crackPattern.test(event)) crack = i;
+  });
+  if (tpIndex < 0) tpIndex = lowest;
+  const events = [];
+  function add(idx, label) {
+    if (idx < 0) return;
+    const { t, bt } = samples[idx];
+    events.push({ idx, t, bt, label });
+  }
+  add(tpIndex, 'TP');
+  add(yellow, 'YELLOW');
+  add(crack, '1st CRACK');
+  events.sort((a, b) => a.t - b.t);
+  return { events, tpIndex };
 }
 
-function buildPhases(samples, events) {
-  const totalTime = samples[samples.length - 1]?.t ?? 0;
-  const yellowEvent = events.find((e) => e.label === 'YELLOW');
-  const yellowFallback = findYellowCrossing(samples);
-  const yellow = Number.isFinite(yellowEvent?.t)
-    ? yellowEvent.t
-    : Number.isFinite(yellowFallback?.t)
-      ? yellowFallback.t
-      : totalTime / 3;
-  const firstCrack = events.find((e) => e.label === '1st CRACK')?.t ?? (totalTime * 2) / 3;
+function buildPhases(samples, events, invalidTime) {
+  const { t: total, bt } = samples.at(-1);
+  const timeOf = (label) => events.find((e) => e.label === label)?.t;
+  const tp = timeOf('TP') ?? 0;
+  const yellow = timeOf('YELLOW');
+  const crack = timeOf('1st CRACK');
+  const invalid = invalidTime || total <= 0 || tp >= total ||
+    [yellow, crack].some((t) => t != null && (t <= tp || t >= total)) ||
+    (yellow != null && crack != null && yellow >= crack);
+  const warnings = [];
+  if (invalid) warnings.push('資料異常，請檢查事件順序與時間');
+  if (yellow == null) warnings.push('缺失轉黃標記');
+  if (crack == null) warnings.push('缺失一爆標記');
 
-  const a = clampTime(yellow, totalTime);
-  const b = clampTime(firstCrack - yellow, totalTime);
-  const c = clampTime(totalTime - firstCrack, totalTime);
-
-  const toPct = (val) => (totalTime ? Math.round((val / totalTime) * 100) : 0);
-  const displayBase = `A ${toPct(a)}% ${formatTimeLabel(a)}｜B ${toPct(b)}% ${formatTimeLabel(b)}｜C ${toPct(c)}% ${formatTimeLabel(c)}`;
-  const kInfo = computeK(samples, events);
-  const kText = Number.isFinite(kInfo?.k) ? `｜K ${kInfo.k.toFixed(3)}` : '｜K -';
-  const display = `${displayBase}${kText}`;
-  const dropBt = samples[samples.length - 1]?.bt ?? 0;
-  const dropText = `drop ${formatTimeLabel(totalTime)} / BT ${Math.round(dropBt)}°C`;
+  function phase(label, duration) {
+    if (invalid || !Number.isFinite(duration)) return label + ' --';
+    return label + ' ' + Math.round(duration / total * 100) + '% ' + formatTimeLabel(duration);
+  }
+  const display = [phase('A', yellow), phase('B', crack - yellow), phase('C', total - crack), ...warnings].join('｜');
+  const dropText = 'drop ' + formatTimeLabel(total) + ' / BT ' + Math.round(bt) + '°C';
   return { display, dropText };
-}
-
-function findYellowCrossing(samples) {
-  for (let i = 1; i < samples.length; i++) {
-    const prev = samples[i - 1];
-    const curr = samples[i];
-    if (!Number.isFinite(prev?.bt) || !Number.isFinite(curr?.bt)) continue;
-    if (!Number.isFinite(prev?.t) || !Number.isFinite(curr?.t)) continue;
-    if (prev.bt < 150 && curr.bt >= 150 && curr.bt !== prev.bt) {
-      const ratio = (150 - prev.bt) / (curr.bt - prev.bt);
-      if (!Number.isFinite(ratio)) continue;
-      const tYellow = prev.t + ratio * (curr.t - prev.t);
-      if (Number.isFinite(tYellow)) {
-        return { t: tYellow, bt: 150 };
-      }
-    }
-  }
-  return null;
-}
-
-function getInterpolatedValueAt(t, times, values) {
-  if (!times?.length || !values?.length) return NaN;
-  let prevIdx = -1;
-  for (let i = 0; i < times.length; i++) {
-    const ti = times[i];
-    const vi = values[i];
-    if (!Number.isFinite(ti)) continue;
-    if (ti > t) {
-      if (prevIdx !== -1 && Number.isFinite(values[prevIdx]) && ti !== times[prevIdx]) {
-        const t0 = times[prevIdx];
-        const v0 = values[prevIdx];
-        const ratio = (t - t0) / (ti - t0);
-        return v0 + ratio * (vi - v0);
-      }
-      return Number.isFinite(vi) ? vi : NaN;
-    }
-    if (Number.isFinite(vi)) prevIdx = i;
-  }
-  if (prevIdx !== -1 && Number.isFinite(values[prevIdx])) {
-    return values[prevIdx];
-  }
-  return NaN;
-}
-
-function computeK(samples, events) {
-  if (!samples?.length || !events?.length) return null;
-  const fcEvent = events.find((e) => e.label === '1st CRACK');
-  if (!fcEvent || !Number.isFinite(fcEvent.t)) return null;
-
-  const times = samples.map((s) => s.t);
-  const btVals = samples.map((s) => s.bt);
-  const t_fc = fcEvent.t;
-  const t_drop = times[times.length - 1];
-  const bt_drop = btVals[btVals.length - 1];
-  const bt_fc = getInterpolatedValueAt(t_fc, times, btVals);
-
-  if (!Number.isFinite(t_drop) || !Number.isFinite(bt_drop) || !Number.isFinite(bt_fc)) return null;
-
-  const deltaBt = bt_drop - bt_fc;
-  const c = (t_drop - t_fc) / 60;
-  if (!Number.isFinite(deltaBt) || !Number.isFinite(c) || deltaBt <= 0 || c <= 0) return null;
-
-  let integral = 0;
-  let prevT = t_fc;
-  let prevBt = bt_fc;
-  let integrated = false;
-
-  for (let i = 0; i < times.length; i++) {
-    const t = times[i];
-    const bt = btVals[i];
-    if (!Number.isFinite(t) || !Number.isFinite(bt) || t < t_fc) continue;
-    const dtMin = (t - prevT) / 60;
-    const y0 = prevBt - bt_fc;
-    const y1 = bt - bt_fc;
-    if (dtMin > 0 && Number.isFinite(y0) && Number.isFinite(y1)) {
-      integral += 0.5 * (y0 + y1) * dtMin;
-      integrated = true;
-    }
-    prevT = t;
-    prevBt = bt;
-  }
-
-  if (prevT < t_drop && Number.isFinite(prevBt)) {
-    const dtMin = (t_drop - prevT) / 60;
-    const y0 = prevBt - bt_fc;
-    const y1 = bt_drop - bt_fc;
-    if (dtMin > 0 && Number.isFinite(y0) && Number.isFinite(y1)) {
-      integral += 0.5 * (y0 + y1) * dtMin;
-      integrated = true;
-    }
-  }
-
-  if (!integrated) return null;
-  const denom = 0.5 * deltaBt * c;
-  if (!Number.isFinite(denom) || denom === 0) return null;
-  const k = integral / denom;
-  return Number.isFinite(k) ? { k } : null;
-}
-
-function clampTime(val, total) {
-  if (!Number.isFinite(val) || val < 0) return 0;
-  if (val > total) return total;
-  return val;
 }
 
 function formatTimeLabel(seconds) {
@@ -780,14 +575,6 @@ function formatTimeLabel(seconds) {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function renderMeta(prepared, headers) {
-  const warnings = [];
-  if (prepared.totalTime < 30 || prepared.sampleCount < 30) {
-    warnings.push('資料時間軸可能解析異常');
-  }
-  metaEl.textContent = warnings.length ? `警告：${warnings.join('；')}` : '';
 }
 
 function niceTimeStep(totalTime) {
@@ -809,15 +596,15 @@ function strokeFillText(ctx, text, x, y, fillColor) {
   ctx.restore();
 }
 
-async function renderPng({ samples, ror, rightMax, tempMax, events, phases, totalTime }, chartTitle) {
+async function renderPng({ samples, tpIndex, events, phases, totalTime, title }, seconds) {
+  const ror = computeRoR(samples, tpIndex, seconds);
+  const { rightMax, tempMax } = getAxisLimits(ror);
   const cssWidth = 1600;
   const cssHeight = 900;
   const titleBandHeight = 36;
   const dpr = window.devicePixelRatio || 1;
   chartCanvas.width = cssWidth * dpr;
   chartCanvas.height = cssHeight * dpr;
-  chartCanvas.style.width = `${cssWidth}px`;
-  chartCanvas.style.height = `${cssHeight}px`;
   const ctx = chartCanvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   if ('textRendering' in ctx) {
@@ -836,9 +623,8 @@ async function renderPng({ samples, ror, rightMax, tempMax, events, phases, tota
 
   const totalDuration = Math.max(totalTime, 1);
 
-  const mapX = (t) => margin.left + (Math.max(0, t) / totalDuration) * plotWidth;
-  const mapTempY = (temp) => margin.top + plotHeight - (clamp(temp, 0, tempMax) / tempMax) * plotHeight;
-  const mapRorY = (rorVal) => mapTempY(rorVal * 10);
+  const geometry = { margin, plotWidth, plotHeight, totalDuration, tempMax };
+  const { mapX, mapTempY, mapRorY } = getPlotMaps(geometry);
 
   drawGrid(ctx, margin, cssWidth, cssHeight, tempMax, totalDuration, mapTempY, mapX);
   drawAxes(ctx, margin, cssWidth, cssHeight, tempMax, rightMax, totalDuration, mapTempY, mapRorY, mapX);
@@ -849,36 +635,20 @@ async function renderPng({ samples, ror, rightMax, tempMax, events, phases, tota
   const powerData = samples.map((s) => s.power * 5);
   const fanData = samples.map((s) => s.fan * 5);
 
-  drawLine(ctx, times, btData, mapX, mapTempY, '#f97316', 2, false);
-  drawLine(ctx, times, etData, mapX, mapTempY, '#94a3b8', 2, false);
-  drawLine(ctx, times, ror.map((v) => (Number.isFinite(v) ? v : null)), mapX, mapRorY, '#3b82f6', 2, false);
+  drawLine(ctx, times, btData, mapX, mapTempY, '#f97316', 2);
+  drawLine(ctx, times, etData, mapX, mapTempY, '#94a3b8', 2);
+  drawLine(ctx, times, ror, mapX, mapRorY, '#3b82f6', 2);
   drawStepped(ctx, times, powerData, mapX, mapTempY, '#ef4444', [6, 4]);
   drawStepped(ctx, times, fanData, mapX, mapTempY, '#10b981', [4, 4]);
 
-  drawEvents(
-    ctx,
-    events,
-    mapX,
-    mapTempY,
-    margin,
-    cssWidth,
-    cssHeight,
-    times,
-    btData,
-    etData,
-    ror,
-    mapRorY,
-    totalDuration,
-    plotWidth,
-    tempMax
-  );
-  drawFooterText(ctx, cssWidth, cssHeight, margin, phases);
+  drawEvents(ctx, events, mapX, mapTempY, margin, cssWidth, cssHeight, tempMax);
+  drawFooterText(ctx, cssWidth, cssHeight, margin, phases, seconds);
 
   ctx.save();
   ctx.font = '18px "Inter", system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  strokeFillText(ctx, chartTitle || 'roast-curve', cssWidth / 2, 24, '#0f172a');
+  strokeFillText(ctx, title, cssWidth / 2, 24, '#0f172a');
   ctx.restore();
 
   const baseCanvas = document.createElement('canvas');
@@ -890,25 +660,14 @@ async function renderPng({ samples, ror, rightMax, tempMax, events, phases, tota
     samples,
     ror,
     events,
-    phases,
-    margin,
-    plotWidth,
-    plotHeight,
-    tempMax,
-    rightMax,
-    totalDuration,
+    ...geometry,
     width: cssWidth,
     height: cssHeight,
-    dpr,
     baseCanvas,
   };
 
-  const blob = await new Promise((resolve) => chartCanvas.toBlob(resolve, 'image/png'));
-  if (blob) {
-    return { blob, url: URL.createObjectURL(blob) };
-  }
-  const dataUrl = chartCanvas.toDataURL('image/png');
-  return { blob: dataUrlToBlob(dataUrl), url: dataUrl };
+  const blob = await new Promise((resolve) => baseCanvas.toBlob(resolve, 'image/png'));
+  return blob || dataUrlToBlob(baseCanvas.toDataURL('image/png'));
 }
 
 function drawGrid(ctx, margin, width, height, tempMax, totalDuration, mapTempY, mapX) {
@@ -1001,15 +760,14 @@ function plotCenter(margin, height) {
   return (height - margin.top - margin.bottom) / 2;
 }
 
-function drawLine(ctx, times, values, mapX, mapY, color, width, dashed) {
+function drawLine(ctx, times, values, mapX, mapY, color, width) {
   ctx.save();
   ctx.strokeStyle = color;
   ctx.lineWidth = width;
-  if (dashed) ctx.setLineDash(dashed);
   ctx.beginPath();
   let started = false;
   for (let i = 0; i < times.length; i++) {
-    if (!Number.isFinite(times[i]) || values[i] === null || !Number.isFinite(values[i])) continue;
+    if (!Number.isFinite(times[i]) || !Number.isFinite(values[i])) continue;
     const x = mapX(times[i]);
     const y = mapY(values[i]);
     if (!started) {
@@ -1052,31 +810,7 @@ function drawStepped(ctx, times, values, mapX, mapY, color, dash) {
   ctx.restore();
 }
 
-function getInterpolatedY(t, seriesTimes, seriesValues, mapYFn) {
-  if (!seriesTimes?.length || !mapYFn) return NaN;
-  let prevIdx = -1;
-  for (let i = 0; i < seriesTimes.length; i++) {
-    const ti = seriesTimes[i];
-    if (!Number.isFinite(ti)) continue;
-    const vi = seriesValues[i];
-    if (ti > t) {
-      if (prevIdx !== -1 && Number.isFinite(seriesValues[prevIdx]) && ti !== seriesTimes[prevIdx]) {
-        const t0 = seriesTimes[prevIdx];
-        const v0 = seriesValues[prevIdx];
-        const ratio = (t - t0) / (ti - t0);
-        return mapYFn(v0 + ratio * (vi - v0));
-      }
-      return Number.isFinite(vi) ? mapYFn(vi) : NaN;
-    }
-    if (Number.isFinite(vi)) prevIdx = i;
-  }
-  if (prevIdx !== -1 && Number.isFinite(seriesValues[prevIdx])) {
-    return mapYFn(seriesValues[prevIdx]);
-  }
-  return NaN;
-}
-
-function drawEvents(ctx, events, mapX, mapY, margin, width, height, times, btData, etData, rorData, mapRorY, totalDuration, plotWidth, tempMax) {
+function drawEvents(ctx, events, mapX, mapY, margin, width, height, tempMax) {
   if (!events.length) return;
   ctx.save();
   ctx.fillStyle = '#f97316';
@@ -1113,17 +847,15 @@ function drawEvents(ctx, events, mapX, mapY, margin, width, height, times, btDat
     const maxWidth = Math.max(topMetrics.width, tempMetrics.width);
     const totalWidth = maxWidth + padding * 2;
     const totalHeight = padding * 2 + topMetrics.height + tempMetrics.height + lineGap;
-    return { topMetrics, tempMetrics, totalWidth, totalHeight };
+    return { totalWidth, totalHeight };
   };
 
   const clampX = (cx, halfWidth) =>
     clamp(cx, margin.left + padding + halfWidth, width - margin.right - padding - halfWidth);
   const overlaps = (a, b) => !(a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y);
-  const yBT = (t) => getInterpolatedY(t, times, btData, mapY);
-  const ordered = [...events].sort((a, b) => a.t - b.t);
   const placements = [];
 
-  ordered.forEach((e) => {
+  events.forEach((e) => {
     const x = mapX(e.t);
     const y = mapY(e.bt);
     ctx.beginPath();
@@ -1137,14 +869,11 @@ function drawEvents(ctx, events, mapX, mapY, margin, width, height, times, btDat
     let chosen = null;
     let fallback = null;
     for (let laneIdx = 0; laneIdx < laneYs.length; laneIdx++) {
-      let yText1 = clamp(laneYs[laneIdx], yBandTop, yBandBottom - lineGap);
-      const boxHeight = padding * 2 + dims.topMetrics.height + dims.tempMetrics.height + lineGap;
-      if (!Number.isFinite(yText1)) yText1 = anchorY;
-      yText1 = clamp(yText1, yBandTop, yBandBottom - lineGap);
+      const yText1 = laneYs[laneIdx];
       const boxY = yText1 - padding;
       const yText2 = yText1 + lineGap;
       const cx = clampX(x, dims.totalWidth / 2);
-      const box = { x: cx - dims.totalWidth / 2, y: boxY, width: dims.totalWidth, height: boxHeight };
+      const box = { x: cx - dims.totalWidth / 2, y: boxY, width: dims.totalWidth, height: dims.totalHeight };
       const collision = laneBoxes[laneIdx].some((b) => overlaps(b, box));
       if (!collision) {
         laneBoxes[laneIdx].push(box);
@@ -1163,13 +892,9 @@ function drawEvents(ctx, events, mapX, mapY, margin, width, height, times, btDat
     }
     if (!chosen) return;
 
-    const guideX = chosen.box.x + chosen.box.width / 2;
-    const guideY = chosen.box.y + chosen.box.height / 2;
     placements.push({
       e,
       placement: chosen,
-      guideX,
-      guideY,
       topLabel,
       tempLabel,
     });
@@ -1179,7 +904,7 @@ function drawEvents(ctx, events, mapX, mapY, margin, width, height, times, btDat
   ctx.lineWidth = 1;
   placements.forEach(({ e, placement, topLabel, tempLabel }) => {
     const eventX = mapX(e.t);
-    const eventY = yBT(e.t);
+    const eventY = mapY(e.bt);
     ctx.beginPath();
     ctx.moveTo(placement.box.x + placement.box.width / 2, placement.box.y + placement.box.height / 2);
     ctx.lineTo(eventX, eventY);
@@ -1212,7 +937,7 @@ function drawEvents(ctx, events, mapX, mapY, margin, width, height, times, btDat
   ctx.restore();
 }
 
-function drawFooterText(ctx, width, height, margin, phases) {
+function drawFooterText(ctx, width, height, margin, phases, seconds) {
   ctx.save();
   ctx.fillStyle = '#0f172a';
   ctx.font = '16px "Inter", system-ui, sans-serif';
@@ -1222,43 +947,26 @@ function drawFooterText(ctx, width, height, margin, phases) {
   strokeFillText(ctx, phases.display, center, height - margin.bottom + 64, '#0f172a');
   ctx.fillStyle = '#334155';
   ctx.font = '15px "Inter", system-ui, sans-serif';
-  strokeFillText(ctx, phases.dropText, center, height - margin.bottom + 96, '#334155');
+  strokeFillText(ctx, phases.dropText + '｜RoR 線性回歸視窗 ' + seconds + ' 秒', center, height - margin.bottom + 96, '#334155');
   ctx.restore();
 }
 
 function setupPointerInteractions() {
-  if (interactionsBound) return;
-  interactionsBound = true;
-  if (!chartCanvas) return;
   chartCanvas.addEventListener('pointerdown', (evt) => {
     if (!plotState) return;
-    isDragging = true;
+    if (activePointerId !== null) return;
     activePointerId = evt.pointerId;
     chartCanvas.setPointerCapture(evt.pointerId);
     handlePointerMove(evt);
   });
   chartCanvas.addEventListener('pointermove', (evt) => {
-    if (!isDragging) return;
-    handlePointerMove(evt);
+    if (evt.pointerId === activePointerId) handlePointerMove(evt);
   });
-  chartCanvas.addEventListener('pointerup', (evt) => {
-    if (!isDragging) return;
-    isDragging = false;
-    if (chartCanvas.hasPointerCapture(evt.pointerId)) {
-      chartCanvas.releasePointerCapture(evt.pointerId);
-    }
-    activePointerId = null;
-  });
-  chartCanvas.addEventListener('pointercancel', (evt) => {
-    if (!isDragging) return;
-    isDragging = false;
-    if (chartCanvas.hasPointerCapture(evt.pointerId)) {
-      chartCanvas.releasePointerCapture(evt.pointerId);
-    }
-    activePointerId = null;
+  // pointerup / pointercancel 都會由瀏覽器自動釋放 capture。
+  chartCanvas.addEventListener('lostpointercapture', (evt) => {
+    if (evt.pointerId === activePointerId) activePointerId = null;
   });
   document.addEventListener('pointerdown', (evt) => {
-    if (!chartCanvas) return;
     if (chartCanvas.contains(evt.target)) return;
     if (tooltipEl && tooltipEl.contains(evt.target)) return;
     clearInteraction();
@@ -1270,8 +978,6 @@ function setupPointerInteractions() {
 
 
 function setupVisualViewportScale() {
-  if (visualViewportBound) return;
-  visualViewportBound = true;
   const updateScale = () => {
     const s = window.visualViewport?.scale || 1;
     const inv = s > 0 ? 1 / s : 1;
@@ -1281,34 +987,19 @@ function setupVisualViewportScale() {
   if (!window.visualViewport) return;
   window.visualViewport.addEventListener('resize', updateScale);
   window.visualViewport.addEventListener('scroll', updateScale);
-  cleanupVisualViewportScale = () => {
-    window.visualViewport.removeEventListener('resize', updateScale);
-    window.visualViewport.removeEventListener('scroll', updateScale);
-  };
-  window.addEventListener('pagehide', cleanupVisualViewportScale, { once: true });
 }
 
 function handlePointerMove(evt) {
   if (!plotState) return;
-  const { margin, plotWidth, plotHeight, totalDuration, samples, ror, tempMax, dpr, baseCanvas, width, height } = plotState;
-  if (!margin || !plotWidth || !plotHeight || !samples?.length) return;
+  const { margin, plotWidth, totalDuration, samples, ror, baseCanvas, width, height } = plotState;
   const rect = chartCanvas.getBoundingClientRect();
-  const scaleX = chartCanvas.width / rect.width;
-  const scaleY = chartCanvas.height / rect.height;
-  const canvasX = (evt.clientX - rect.left) * scaleX;
-  const canvasY = (evt.clientY - rect.top) * scaleY;
-  const cssX = canvasX / (dpr || 1);
-  const cssY = canvasY / (dpr || 1);
+  const cssX = (evt.clientX - rect.left) * width / rect.width;
   const clampedX = clamp(cssX, margin.left, width - margin.right);
-  if (cssX < margin.left || cssX > width - margin.right || cssY < margin.top || cssY > height - margin.bottom) {
-    if (!isDragging) return;
-  }
   const tClick = clamp(((clampedX - margin.left) / plotWidth) * totalDuration, 0, totalDuration);
   const nearestIdx = findNearestSampleIndex(samples, tClick);
   if (nearestIdx === -1) return;
   const sample = samples[nearestIdx];
   const maps = getPlotMaps(plotState);
-  if (!maps) return;
   const ctx = chartCanvas.getContext('2d');
   restoreBaseImage(ctx, baseCanvas);
 
@@ -1331,7 +1022,9 @@ function handlePointerMove(evt) {
   }
 
   const tooltip = getTooltip();
-  const eventLabel = sample.event || plotState.events.find((e) => e.idx === nearestIdx)?.label || '';
+  const eventLabel = sample.event && sample.event !== 'NULL'
+    ? sample.event
+    : plotState.events.find((e) => e.idx === nearestIdx)?.label;
   const timeText = `時間 ${formatTimeLabel(sample.t)}`;
   const btText = `BT ${Number.isFinite(sample.bt) ? Math.round(sample.bt) : '--'}°C`;
   const etText = `ET ${Number.isFinite(sample.et) ? Math.round(sample.et) : '--'}°C`;
@@ -1374,9 +1067,7 @@ function positionTooltipCentered() {
 }
 
 function getPlotMaps(state) {
-  if (!state) return null;
   const { margin, plotWidth, plotHeight, totalDuration, tempMax } = state;
-  if (!margin || !plotWidth || !plotHeight || !totalDuration) return null;
   const mapX = (t) => margin.left + (Math.max(0, t) / totalDuration) * plotWidth;
   const mapTempY = (temp) => margin.top + plotHeight - (clamp(temp, 0, tempMax) / tempMax) * plotHeight;
   const mapRorY = (rorVal) => mapTempY(rorVal * 10);
@@ -1478,7 +1169,6 @@ function findNearestSampleIndex(samples, target) {
 }
 
 function clearInteraction() {
-  isDragging = false;
   if (activePointerId !== null && chartCanvas?.hasPointerCapture?.(activePointerId)) {
     chartCanvas.releasePointerCapture(activePointerId);
   }

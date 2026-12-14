@@ -23,6 +23,10 @@
         <div class="hint">支援 .csv 或 .zip（會自動挑出首個 CSV；忽略 .rop）。選檔後自動繪圖。</div>
         <div class="hint">iPhone 若要選 Google Drive，請先在「檔案 App」啟用 Google Drive。</div>
       </div>
+      <label class="ror-setting" for="ror-window">
+        RoR 線性回歸視窗
+        <input id="ror-window" type="number" inputmode="numeric" min="2" max="300" step="1" value="30"> 秒
+      </label>
       <div class="actions">
         <button id="download" class="button ghost" type="button" disabled>下載 PNG</button>
         <button id="share" class="button ghost" type="button" disabled>分享 / 儲存</button>
@@ -38,7 +42,6 @@
       <div id="curve-wrap" class="curve-wrap">
         <canvas id="curve" aria-label="烘焙曲線圖"></canvas>
       </div>
-      <img id="png-preview" alt="烘焙曲線預覽" />
       <div class="x-footer">
         <div id="phase-text" class="phase"></div>
         <div id="drop-text" class="phase minor"></div>
