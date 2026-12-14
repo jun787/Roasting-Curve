@@ -642,7 +642,7 @@ async function renderPng({ samples, tpIndex, events, phases, totalTime, title },
   drawStepped(ctx, times, fanData, mapX, mapTempY, '#10b981', [4, 4]);
 
   drawEvents(ctx, events, mapX, mapTempY, margin, cssWidth, cssHeight, tempMax);
-  drawFooterText(ctx, cssWidth, cssHeight, margin, phases, seconds);
+  drawFooterText(ctx, cssWidth, cssHeight, margin, phases);
 
   ctx.save();
   ctx.font = '18px "Inter", system-ui, sans-serif';
@@ -937,7 +937,7 @@ function drawEvents(ctx, events, mapX, mapY, margin, width, height, tempMax) {
   ctx.restore();
 }
 
-function drawFooterText(ctx, width, height, margin, phases, seconds) {
+function drawFooterText(ctx, width, height, margin, phases) {
   ctx.save();
   ctx.fillStyle = '#0f172a';
   ctx.font = '16px "Inter", system-ui, sans-serif';
@@ -947,7 +947,7 @@ function drawFooterText(ctx, width, height, margin, phases, seconds) {
   strokeFillText(ctx, phases.display, center, height - margin.bottom + 64, '#0f172a');
   ctx.fillStyle = '#334155';
   ctx.font = '15px "Inter", system-ui, sans-serif';
-  strokeFillText(ctx, phases.dropText + '｜RoR 線性回歸視窗 ' + seconds + ' 秒', center, height - margin.bottom + 96, '#334155');
+  strokeFillText(ctx, phases.dropText, center, height - margin.bottom + 96, '#334155');
   ctx.restore();
 }
 

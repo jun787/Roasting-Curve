@@ -125,6 +125,7 @@ header p {
 }
 
 .ror-setting {
+  font-variant-numeric: tabular-nums;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
