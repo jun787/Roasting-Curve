@@ -115,7 +115,7 @@ header p {
   padding-top: 40px;
 }
 
-#curve {
+.curve-wrap canvas {
   width: 100% !important;
   display: block;
   max-width: 100%;
@@ -165,4 +165,40 @@ header p {
   .page {
     padding: 20px 14px 32px;
   }
+}
+
+.actions, .metrics {display:flex; flex-wrap:wrap; gap:8px; align-items:center}
+.actions {margin:14px 0}
+article, details details {border-top:1px solid #334155; padding:16px 0}
+article, .status, .metrics {overflow-wrap:anywhere}
+.status {white-space:pre-line}
+summary {cursor:pointer;font-weight:700;padding:6px 0}
+#analysis {font-variant-numeric:tabular-nums}
+#analysis > summary {font-size:1.25rem}
+#analysis select, #params input {
+  padding:9px; border-radius:8px; color:inherit; background:#0f172a;
+  border:1px solid #475569; font-size:16px; max-width:100%; box-sizing:border-box
+}
+#choice, #params input {width:100%}
+#params {display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px;margin:12px 0}
+#error,.metrics strong {color:#fbbf24}
+.metrics div {flex:1;background:#1e293b;border-radius:10px;padding:10px}
+.metrics strong {display:block;font-size:clamp(16px,4vw,24px)}
+.scroll {overflow-x:auto}
+table {width:100%;white-space:nowrap;border-collapse:collapse;font-size:14px}
+th,td {text-align:right;padding:8px 6px;border-bottom:1px solid #334155}
+th:first-child,td:first-child {text-align:left;position:sticky;left:0;background:#0e172a}
+small,th {color:#b8c7dc}
+small {display:block}
+.stack {display:flex;background:#223048;height:16px;border-radius:5px;overflow:hidden;margin:8px 0}
+.bar {display:grid;grid-template-columns:28px 1fr 88px;gap:8px;align-items:center;text-align:right}
+#results svg {display:block;width:100%;max-height:300px}
+#results details {margin-top:18px}
+h4 {margin:22px 0 8px}
+@media(max-width:480px){
+  .card {padding:14px}
+  .button.ghost {padding:10px}
+  .metrics div {padding:6px;font-size:13px}
+  .metrics div:first-child {flex:1.5}
+  th,td {font-size:12px;padding:8px 4px}
 }

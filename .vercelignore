@@ -1,2 +1,3 @@
 # 本機烘焙紀錄不隨網站發布
 test-data/
+*.test.cjs
