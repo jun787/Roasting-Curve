@@ -1,24 +1,10 @@
 const fileInput = document.getElementById('file-input');
 const statusEl = document.getElementById('status');
-const metaEl = document.getElementById('meta');
-const chartCanvas = document.getElementById('curve');
-const chartContainer = document.getElementById('curve-wrap');
 const windowInput = document.getElementById('ror-window');
-const phaseTextEl = document.getElementById('phase-text');
-const dropTextEl = document.getElementById('drop-text');
-const downloadBtn = document.getElementById('download');
-const shareBtn = document.getElementById('share');
-let plotState = null;
-let tooltipEl = null;
-let activePointerId = null;
-let currentChart = null;
-let lastPngBlob = null;
-let revision = 0;
 let windowTimer;
 const storageKey = 'roast.rorWindowSeconds';
 
 ensureEnvironment();
-setupPointerInteractions();
 setupVisualViewportScale();
 
 function validWindow(seconds) {
@@ -48,7 +34,8 @@ function applyWindow() {
   } catch {
     // 儲存失敗不影響本次繪圖。
   }
-  if (currentChart) redraw();
+  batches.forEach(updateRoR);
+  redraw();
 }
 
 windowInput.addEventListener('input', () => {
@@ -59,91 +46,87 @@ windowInput.addEventListener('input', () => {
 });
 windowInput.addEventListener('blur', applyWindow);
 
-function resetExport() {
-  lastPngBlob = null;
-  downloadBtn.disabled = shareBtn.disabled = true;
-  clearInteraction();
-  plotState = null;
-  return ++revision;
-}
 
-fileInput.addEventListener('change', async () => {
-  const [file] = fileInput.files;
-  if (!file) return;
-  const id = resetExport();
-  currentChart = null;
-  chartCanvas.getContext('2d').clearRect(0, 0, chartCanvas.width, chartCanvas.height);
-  updateStatus('處理檔案：' + file.name + '…');
-  metaEl.textContent = phaseTextEl.textContent = dropTextEl.textContent = '';
+const batches = [];
+const shared = document.querySelector('#shared');
+const panel = analysisPanel(batches);
+let sequence = 0;
+let generation = 0;
+let queue = Promise.resolve();
 
-  try {
-    const csvText = await readTextFromFile(file);
-    if (id !== revision) return;
-    currentChart = prepareSeries(parseCsv(csvText));
-    currentChart.title = sanitizeTitle(file.name);
-    const { samples, totalTime, phases } = currentChart;
-    if (totalTime < 30 || samples.length < 30) metaEl.textContent = '警告：資料時間軸可能解析異常';
-    phaseTextEl.textContent = phases.display;
-    dropTextEl.textContent = phases.dropText;
-    redraw();
-  } catch (error) {
-    if (id === revision) updateStatus(error.message || '無法讀取烘焙資料。');
-  }
-});
+shared.onchange = () => redraw();
+document.querySelector('#clear').onclick = () => {
+  generation++;
+  batches.splice(0).forEach(b => b.dispose());
+  panel.refresh();
+  updateStatus('等待上傳檔案…');
+};
 
-async function redraw() {
-  const id = resetExport();
-  updateStatus('正在繪製曲線…');
-  try {
-    const blob = await renderPng(currentChart, windowSeconds);
-    // 舊圖的非同步編碼可能比新圖更晚完成。
-    if (id !== revision) return;
-    lastPngBlob = blob;
-    downloadBtn.disabled = shareBtn.disabled = false;
-    updateStatus('PNG 已產生，可下載或分享。');
-  } catch (error) {
-    if (id === revision) updateStatus(error.message || '無法產生 PNG。');
-  }
-}
-
-downloadBtn.addEventListener('click', downloadCurrentPng);
-
-shareBtn.addEventListener('click', async () => {
-  if (!lastPngBlob) return;
-  const id = revision;
-  try {
-    if (navigator.share && navigator.canShare) {
-      const file = new File([lastPngBlob], currentChart.title + '.png', { type: 'image/png' });
-      const data = { files: [file] };
-      if (navigator.canShare(data)) {
-        await navigator.share(data);
-        if (id === revision) updateStatus('已分享圖片。');
-        return;
+fileInput.onchange = () => {
+  const files = [...fileInput.files];
+  fileInput.value = '';
+  const token = generation;
+  queue = queue.then(async () => {
+    const errors = [];
+    for (const file of files) {
+      if (token !== generation) return;
+      updateStatus('讀取中… ' + file.name);
+      try {
+        const text = await readTextFromFile(file);
+        if (token !== generation) return;
+        const parsed = parseCsv(text);
+        const chart = prepareSeries(parsed);
+        if (!chart.samples.some(s => s.validBt)) throw new Error('沒有有效的 BT 資料');
+        if (!Number.isFinite(chart.totalTime)) throw new Error('時間超出可用範圍');
+        const batch = { ...chart, id: ++sequence, name: file.name, title: sanitizeTitle(file.name),
+          raw: rawSeries(parsed,chart.factor) };
+        updateRoR(batch);
+        panel.calculate(batch);
+        mount(batch);
+        batches.push(batch);
+        if (!shared.checked) batch.draw(batch.scale);
+      } catch (e) {
+        errors.push(file.name + '｜' + e.message);
       }
     }
-  } catch (err) {
-    if (id !== revision) return;
-    if (err.name === 'AbortError') {
-      updateStatus('已取消分享');
-      return;
-    }
-    updateStatus('無法分享，改用下載。');
+    if (token !== generation) return;
+    if (shared.checked) redraw();
+    panel.refresh();
+    updateStatus(['共 ' + batches.length + ' 批', ...errors].join('\n'));
+  });
+};
+
+function rawSeries({ rows,mapping,total },factor) {
+  function timestamp(v) {
+    if (!/^(?:(?:\d+:)?[0-5]?\d:[0-5]?\d|\d+)(?:\.\d+)?$/.test(v)) return NaN;
+    return parseTime(v);
   }
-  downloadCurrentPng();
-});
+  return {
+    total: timestamp(total),
+    points: rows.map(row => ({
+      t: timestamp(row[mapping.time])*factor,
+      bt: /^-?\d+(?:\.\d+)?\s*°?C?$/i.test(row[mapping.bt]) ? parseNumber(row[mapping.bt]) : NaN,
+      event: row[mapping.event] || ''
+    }))
+  };
+}
+
+function updateRoR(b) {
+  b.ror = computeRoR(b.samples,b.tpIndex,windowSeconds);
+  const peak = b.samples.reduce((n,p) => Math.max(n,p.bt,p.et),0);
+  const rightMax = Math.max(getAxisLimits(b.ror).rightMax,Math.min(60,Math.ceil(peak/10)));
+  b.scale = { rightMax, tempMax:rightMax*10, totalTime:b.totalTime };
+}
+
+function redraw() {
+  if (!batches.length) return;
+  const rightMax = Math.max(...batches.map(b => b.scale.rightMax));
+  const common = { rightMax,tempMax:rightMax*10,totalTime:Math.max(...batches.map(b => b.totalTime)) };
+  batches.forEach(b => b.draw(shared.checked ? common : b.scale));
+}
 
 function updateStatus(message) {
   statusEl.textContent = message;
-}
-
-function downloadCurrentPng() {
-  if (!lastPngBlob) return;
-  const link = document.createElement('a');
-  const url = URL.createObjectURL(lastPngBlob);
-  link.href = url;
-  link.download = `${currentChart.title}.png`;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 function ensureEnvironment() {
@@ -153,15 +136,10 @@ function ensureEnvironment() {
 
   const missing = [];
   if (!fileInput) missing.push('找不到 #file-input');
-  if (!metaEl) missing.push('找不到 #meta');
-  if (!chartCanvas) missing.push('找不到 #curve');
-  if (!chartContainer) missing.push('找不到 #curve-wrap');
   if (!windowInput) missing.push('找不到 #ror-window');
-  if (!downloadBtn) missing.push('找不到 #download 按鈕');
-  if (!shareBtn) missing.push('找不到 #share 按鈕');
   if (!window.Papa) missing.push('缺少 Papa Parse');
   if (!window.JSZip) missing.push('缺少 JSZip');
-  const ctx = chartCanvas?.getContext?.('2d');
+  const ctx = document.createElement('canvas').getContext('2d');
   if (!ctx) missing.push('無法取得畫布 2D context');
 
   if (missing.length) {
@@ -223,7 +201,7 @@ function parseCsv(csvText) {
 
   const trimmedRows = rows.map((row) => row.map((cell) => String(cell).trim()));
   const limit = Math.min(trimmedRows.length, 100);
-  let best = null;
+  let best = null, fallback;
 
   for (let i = 0; i < limit; i++) {
     const candidateHeaders = trimmedRows[i];
@@ -231,6 +209,10 @@ function parseCsv(csvText) {
     if (mapping.time === undefined || mapping.bt === undefined) continue;
 
     const body = trimmedRows.slice(i + 1);
+    const meta = trimmedRows.slice(0,i).findIndex(r => r.some(c => normalizeKey(c) === 'roastingtotaltime'));
+    const col = meta < 0 ? -1 : trimmedRows[meta].findIndex(c => normalizeKey(c) === 'roastingtotaltime');
+    const candidate = { rows: body, mapping, total: trimmedRows[meta+1]?.[col] };
+    fallback ??= candidate;
     const stats = evaluateTimeColumn(body, mapping.time, 80);
     const qualifies =
       stats.finiteCount >= 30 && stats.uniqueCount >= 30 && stats.range >= 60 && stats.positiveDtRatio > 0.7;
@@ -238,11 +220,11 @@ function parseCsv(csvText) {
 
     const score = stats.uniqueCount + stats.range + stats.positiveDtRatio * 100;
     if (!best || score > best.score) {
-      best = { rows: body, mapping, score };
+      best = { ...candidate, score };
     }
   }
 
-  if (best) return { rows: best.rows, mapping: best.mapping };
+  if (best || fallback) return best || fallback;
   return { rows: trimmedRows.slice(1), mapping: buildMapping(trimmedRows[0]) };
 }
 
@@ -442,7 +424,7 @@ function prepareSeries({ rows, mapping }) {
 
   const { events, tpIndex } = extractEvents(sorted);
   const phases = buildPhases(sorted, events, invalidTime);
-  return { samples: sorted, events, tpIndex, phases, totalTime: sorted.at(-1).t };
+  return { factor: looksMinute ? 60 : 1, samples: sorted, events, tpIndex, phases, totalTime: sorted.at(-1).t };
 }
 
 function getAxisLimits(ror) {
@@ -581,7 +563,7 @@ function niceTimeStep(totalTime) {
   const candidates = [15, 30, 45, 60, 90, 120, 150, 180, 210, 240, 300, 360, 420, 480, 540, 600, 720, 900];
   const target = totalTime / 8;
   const match = candidates.find((c) => c >= target);
-  return match || candidates[candidates.length - 1];
+  return match || Math.ceil(target);
 }
 
 function strokeFillText(ctx, text, x, y, fillColor) {
@@ -596,13 +578,10 @@ function strokeFillText(ctx, text, x, y, fillColor) {
   ctx.restore();
 }
 
-async function renderPng({ samples, tpIndex, events, phases, totalTime, title }, seconds) {
-  const ror = computeRoR(samples, tpIndex, seconds);
-  const { rightMax, tempMax } = getAxisLimits(ror);
+function renderChart(chartCanvas,{ samples,events,phases,title,ror },{ rightMax,tempMax,totalTime },dpr) {
   const cssWidth = 1600;
   const cssHeight = 900;
   const titleBandHeight = 36;
-  const dpr = window.devicePixelRatio || 1;
   chartCanvas.width = cssWidth * dpr;
   chartCanvas.height = cssHeight * dpr;
   const ctx = chartCanvas.getContext('2d');
@@ -651,23 +630,7 @@ async function renderPng({ samples, tpIndex, events, phases, totalTime, title },
   strokeFillText(ctx, title, cssWidth / 2, 24, '#0f172a');
   ctx.restore();
 
-  const baseCanvas = document.createElement('canvas');
-  baseCanvas.width = chartCanvas.width;
-  baseCanvas.height = chartCanvas.height;
-  const baseCtx = baseCanvas.getContext('2d');
-  baseCtx.drawImage(chartCanvas, 0, 0);
-  plotState = {
-    samples,
-    ror,
-    events,
-    ...geometry,
-    width: cssWidth,
-    height: cssHeight,
-    baseCanvas,
-  };
-
-  const blob = await new Promise((resolve) => baseCanvas.toBlob(resolve, 'image/png'));
-  return blob || dataUrlToBlob(baseCanvas.toDataURL('image/png'));
+  return { samples,ror,events,...geometry,width:cssWidth,height:cssHeight };
 }
 
 function drawGrid(ctx, margin, width, height, tempMax, totalDuration, mapTempY, mapX) {
@@ -951,32 +914,6 @@ function drawFooterText(ctx, width, height, margin, phases) {
   ctx.restore();
 }
 
-function setupPointerInteractions() {
-  chartCanvas.addEventListener('pointerdown', (evt) => {
-    if (!plotState) return;
-    if (activePointerId !== null) return;
-    activePointerId = evt.pointerId;
-    chartCanvas.setPointerCapture(evt.pointerId);
-    handlePointerMove(evt);
-  });
-  chartCanvas.addEventListener('pointermove', (evt) => {
-    if (evt.pointerId === activePointerId) handlePointerMove(evt);
-  });
-  // pointerup / pointercancel 都會由瀏覽器自動釋放 capture。
-  chartCanvas.addEventListener('lostpointercapture', (evt) => {
-    if (evt.pointerId === activePointerId) activePointerId = null;
-  });
-  document.addEventListener('pointerdown', (evt) => {
-    if (chartCanvas.contains(evt.target)) return;
-    if (tooltipEl && tooltipEl.contains(evt.target)) return;
-    clearInteraction();
-  });
-  document.addEventListener('keydown', (evt) => {
-    if (evt.key === 'Escape') clearInteraction();
-  });
-}
-
-
 function setupVisualViewportScale() {
   const updateScale = () => {
     const s = window.visualViewport?.scale || 1;
@@ -989,83 +926,6 @@ function setupVisualViewportScale() {
   window.visualViewport.addEventListener('scroll', updateScale);
 }
 
-function handlePointerMove(evt) {
-  if (!plotState) return;
-  const { margin, plotWidth, totalDuration, samples, ror, baseCanvas, width, height } = plotState;
-  const rect = chartCanvas.getBoundingClientRect();
-  const cssX = (evt.clientX - rect.left) * width / rect.width;
-  const clampedX = clamp(cssX, margin.left, width - margin.right);
-  const tClick = clamp(((clampedX - margin.left) / plotWidth) * totalDuration, 0, totalDuration);
-  const nearestIdx = findNearestSampleIndex(samples, tClick);
-  if (nearestIdx === -1) return;
-  const sample = samples[nearestIdx];
-  const maps = getPlotMaps(plotState);
-  const ctx = chartCanvas.getContext('2d');
-  restoreBaseImage(ctx, baseCanvas);
-
-  const xCursor = maps.mapX(sample.t);
-  ctx.save();
-  ctx.strokeStyle = 'rgba(100,116,139,0.8)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(xCursor, margin.top);
-  ctx.lineTo(xCursor, height - margin.bottom);
-  ctx.stroke();
-  ctx.restore();
-
-  drawCursorPoint(ctx, xCursor, maps.mapTempY(sample.bt), '#f97316');
-  if (Number.isFinite(sample.et)) {
-    drawCursorPoint(ctx, xCursor, maps.mapTempY(sample.et), '#94a3b8');
-  }
-  if (Number.isFinite(ror[nearestIdx])) {
-    drawCursorPoint(ctx, xCursor, maps.mapRorY(ror[nearestIdx]), '#3b82f6');
-  }
-
-  const tooltip = getTooltip();
-  const eventLabel = sample.event && sample.event !== 'NULL'
-    ? sample.event
-    : plotState.events.find((e) => e.idx === nearestIdx)?.label;
-  const timeText = `時間 ${formatTimeLabel(sample.t)}`;
-  const btText = `BT ${Number.isFinite(sample.bt) ? Math.round(sample.bt) : '--'}°C`;
-  const etText = `ET ${Number.isFinite(sample.et) ? Math.round(sample.et) : '--'}°C`;
-  const rorText = `RoR ${Number.isFinite(ror[nearestIdx]) ? ror[nearestIdx].toFixed(1) : '--'} °C/分`;
-  const powerText = `火力 ${Number.isFinite(sample.power) ? sample.power : '--'}`;
-  const fanText = `風門 ${Number.isFinite(sample.fan) ? sample.fan : '--'}`;
-  const eventText = eventLabel ? `事件 ${eventLabel}` : '';
-  setTooltipContent(tooltip, [timeText, btText, etText, rorText, `${powerText} ${fanText}`, eventText].filter(Boolean));
-  positionTooltipCentered();
-  tooltip.style.opacity = '1';
-}
-
-function setTooltipContent(tooltip, items) {
-  tooltip.innerHTML = '';
-  items.forEach((item, idx) => {
-    if (idx > 0) {
-      const separator = document.createElement('span');
-      separator.textContent = '｜';
-      separator.style.opacity = '0.65';
-      separator.style.flex = '0 0 auto';
-      tooltip.appendChild(separator);
-    }
-    const chunk = document.createElement('span');
-    chunk.textContent = item;
-    chunk.style.whiteSpace = 'nowrap';
-    chunk.style.flex = '0 0 auto';
-    tooltip.appendChild(chunk);
-  });
-}
-
-
-function positionTooltipCentered() {
-  if (!tooltipEl || !chartContainer) return;
-  const containerWidth = chartContainer.getBoundingClientRect().width;
-  const tooltipWidth = tooltipEl.offsetWidth;
-  const xCenter = (containerWidth - tooltipWidth) / 2;
-  const maxX = Math.max(8, containerWidth - tooltipWidth - 8);
-  const x = Math.max(8, Math.min(xCenter, maxX));
-  tooltipEl.style.left = `${x}px`;
-}
-
 function getPlotMaps(state) {
   const { margin, plotWidth, plotHeight, totalDuration, tempMax } = state;
   const mapX = (t) => margin.left + (Math.max(0, t) / totalDuration) * plotWidth;
@@ -1074,111 +934,285 @@ function getPlotMaps(state) {
   return { mapX, mapTempY, mapRorY };
 }
 
-function restoreBaseImage(ctx, baseCanvas) {
-  if (!ctx || !baseCanvas) return;
-  ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.clearRect(0, 0, chartCanvas.width, chartCanvas.height);
-  ctx.drawImage(baseCanvas, 0, 0);
-  ctx.restore();
-}
+function mount(batch) {
+  const root = document.querySelector('#batch').content.firstElementChild.cloneNode(true);
+  const chartCanvas = root.querySelector('canvas');
+  const chartContainer = chartCanvas.parentElement;
+  const [downloadBtn,shareBtn,removeBtn] = root.querySelectorAll('button');
+  const report = message => root.querySelector('[role=status]').textContent = message;
+  const controller = new AbortController();
+  const { signal } = controller;
+  let plotState, tooltipEl, activePointerId = null;
+  root.querySelector('strong').textContent = '#' + batch.id + ' ' + batch.name;
+  root.querySelector('.phase').textContent = batch.phases.display;
+  root.querySelector('.minor').textContent = batch.phases.dropText;
+  if (batch.totalTime < 30 || batch.samples.length < 30)
+    root.querySelector('.meta').textContent = '警告：資料時間軸可能解析異常';
+  document.querySelector('#charts').append(root);
+  setupPointerInteractions();
+  batch.draw = scale => {
+    clearInteraction();
+    plotState = renderChart(chartCanvas,batch,scale,1);
+  };
+  batch.dispose = () => {
+    controller.abort();
+    chartCanvas.width = 0;
+    root.remove();
+  };
+  removeBtn.onclick = () => {
+    batch.dispose();
+    batches.splice(batches.indexOf(batch),1);
+    if (shared.checked) redraw();
+    panel.refresh();
+    updateStatus('共 ' + batches.length + ' 批');
+  };
 
-function drawCursorPoint(ctx, x, y, color) {
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-  ctx.save();
-  ctx.fillStyle = color;
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(x, y, 4, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-}
-
-function getTooltip() {
-  if (tooltipEl) return tooltipEl;
-  const containerStyle = window.getComputedStyle(chartContainer);
-  if (containerStyle.position === 'static') {
-    chartContainer.style.position = 'relative';
-  }
-  if (parseFloat(containerStyle.paddingTop) < 40) {
-    chartContainer.style.paddingTop = '40px';
-  }
-  tooltipEl = document.createElement('div');
-  tooltipEl.id = 'cursor-tooltip';
-  tooltipEl.style.position = 'absolute';
-  tooltipEl.style.top = '0';
-  tooltipEl.style.left = '0';
-  tooltipEl.style.right = 'auto';
-  tooltipEl.style.width = 'max-content';
-  tooltipEl.style.transform = 'scale(var(--vv-scale, 1))';
-  tooltipEl.style.transformOrigin = 'top left';
-  tooltipEl.style.willChange = 'transform';
-  tooltipEl.style.zIndex = '3';
-  tooltipEl.style.padding = '6px 10px';
-  tooltipEl.style.boxSizing = 'border-box';
-  tooltipEl.style.background = 'rgba(255,255,255,0.95)';
-  tooltipEl.style.border = '1px solid rgba(15,23,42,0.15)';
-  tooltipEl.style.borderRadius = '8px 8px 0 0';
-  tooltipEl.style.color = '#0f172a';
-  tooltipEl.style.fontFamily = '"Inter", system-ui, sans-serif';
-  tooltipEl.style.fontSize = 'clamp(12px, 3.5vw, 18px)';
-  tooltipEl.style.lineHeight = '1.35';
-  tooltipEl.style.maxWidth = 'calc(100% / var(--vv-scale, 1) - 16px)';
-  tooltipEl.style.maxHeight = '30vh';
-  tooltipEl.style.overflow = 'auto';
-  tooltipEl.style.display = 'flex';
-  tooltipEl.style.flexWrap = 'wrap';
-  tooltipEl.style.gap = '0 6px';
-  tooltipEl.style.whiteSpace = 'normal';
-  tooltipEl.style.wordBreak = 'normal';
-  tooltipEl.style.overflowWrap = 'normal';
-  tooltipEl.style.pointerEvents = 'none';
-  tooltipEl.style.opacity = '0';
-  tooltipEl.style.transition = 'opacity 0.1s ease';
-  chartContainer.appendChild(tooltipEl);
-  return tooltipEl;
-}
-
-function findNearestSampleIndex(samples, target) {
-  let lo = 0;
-  let hi = samples.length - 1;
-  while (lo <= hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    const tMid = samples[mid].t;
-    if (tMid === target) return mid;
-    if (tMid < target) lo = mid + 1;
-    else hi = mid - 1;
-  }
-  const candidates = [];
-  if (lo < samples.length) candidates.push(lo);
-  if (lo - 1 >= 0) candidates.push(lo - 1);
-  if (!candidates.length) return -1;
-  let best = candidates[0];
-  let bestDiff = Math.abs(samples[best].t - target);
-  for (let i = 1; i < candidates.length; i++) {
-    const idx = candidates[i];
-    const diff = Math.abs(samples[idx].t - target);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      best = idx;
+  function exportImage(share) {
+    const canvas = document.createElement('canvas');
+    try {
+      renderChart(canvas,batch,batch.scale,window.devicePixelRatio || 1);
+      const blob = dataUrlToBlob(canvas.toDataURL('image/png'));
+      if (!blob.size) throw new Error();
+      const file = new File([blob],batch.title+'.png',{type:'image/png'});
+      if (share && navigator.share && navigator.canShare?.({files:[file]})) {
+        navigator.share({files:[file]}).then(() => report('已分享圖片。')).catch(e => {
+          if (e.name === 'AbortError') report('已取消分享');
+          else download(file);
+        });
+      } else download(file);
+    } catch {
+      report('無法匯出圖片，請確認裝置可用記憶體。');
+    } finally {
+      canvas.width = 0;
     }
   }
-  return best;
-}
+  function download(file) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = file.name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href),60000);
+  }
+  downloadBtn.onclick = () => exportImage(false);
+  shareBtn.onclick = () => exportImage(true);
 
-function clearInteraction() {
-  if (activePointerId !== null && chartCanvas?.hasPointerCapture?.(activePointerId)) {
-    chartCanvas.releasePointerCapture(activePointerId);
+  function setupPointerInteractions() {
+    chartCanvas.addEventListener('pointerdown', (evt) => {
+      if (!plotState) return;
+      if (activePointerId !== null) return;
+      activePointerId = evt.pointerId;
+      chartCanvas.setPointerCapture(evt.pointerId);
+      handlePointerMove(evt);
+    });
+    chartCanvas.addEventListener('pointermove', (evt) => {
+      if (evt.pointerId === activePointerId) handlePointerMove(evt);
+    });
+    // pointerup / pointercancel 都會由瀏覽器自動釋放 capture。
+    chartCanvas.addEventListener('lostpointercapture', (evt) => {
+      if (evt.pointerId === activePointerId) activePointerId = null;
+    });
+    document.addEventListener('pointerdown', (evt) => {
+      if (chartCanvas.contains(evt.target)) return;
+      if (tooltipEl && tooltipEl.contains(evt.target)) return;
+      clearInteraction();
+    }, { signal });
+    document.addEventListener('keydown', (evt) => {
+      if (evt.key === 'Escape') clearInteraction();
+    }, { signal });
   }
-  activePointerId = null;
-  if (tooltipEl) {
-    tooltipEl.style.opacity = '0';
-    tooltipEl.innerHTML = '';
-  }
-  if (plotState?.baseCanvas) {
+
+
+  function handlePointerMove(evt) {
+    if (!plotState) return;
+    const { margin, plotWidth, totalDuration, samples, ror, width, height } = plotState;
+    if (!plotState.baseCanvas) {
+      plotState.baseCanvas = document.createElement('canvas');
+      plotState.baseCanvas.width = chartCanvas.width;
+      plotState.baseCanvas.height = chartCanvas.height;
+      plotState.baseCanvas.getContext('2d').drawImage(chartCanvas,0,0);
+    }
+    const rect = chartCanvas.getBoundingClientRect();
+    const cssX = (evt.clientX - rect.left) * width / rect.width;
+    const clampedX = clamp(cssX, margin.left, width - margin.right);
+    const tClick = clamp(((clampedX - margin.left) / plotWidth) * totalDuration, 0, totalDuration);
+    const nearestIdx = findNearestSampleIndex(samples, tClick);
+    if (nearestIdx === -1) return;
+    const sample = samples[nearestIdx];
+    const maps = getPlotMaps(plotState);
     const ctx = chartCanvas.getContext('2d');
     restoreBaseImage(ctx, plotState.baseCanvas);
+
+    const xCursor = maps.mapX(sample.t);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(100,116,139,0.8)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(xCursor, margin.top);
+    ctx.lineTo(xCursor, height - margin.bottom);
+    ctx.stroke();
+    ctx.restore();
+
+    drawCursorPoint(ctx, xCursor, maps.mapTempY(sample.bt), '#f97316');
+    if (Number.isFinite(sample.et)) {
+      drawCursorPoint(ctx, xCursor, maps.mapTempY(sample.et), '#94a3b8');
+    }
+    if (Number.isFinite(ror[nearestIdx])) {
+      drawCursorPoint(ctx, xCursor, maps.mapRorY(ror[nearestIdx]), '#3b82f6');
+    }
+
+    const tooltip = getTooltip();
+    const eventLabel = sample.event && sample.event !== 'NULL'
+      ? sample.event
+      : plotState.events.find((e) => e.idx === nearestIdx)?.label;
+    const timeText = `時間 ${formatTimeLabel(sample.t)}`;
+    const btText = `BT ${Number.isFinite(sample.bt) ? Math.round(sample.bt) : '--'}°C`;
+    const etText = `ET ${Number.isFinite(sample.et) ? Math.round(sample.et) : '--'}°C`;
+    const rorText = `RoR ${Number.isFinite(ror[nearestIdx]) ? ror[nearestIdx].toFixed(1) : '--'} °C/分`;
+    const powerText = `火力 ${Number.isFinite(sample.power) ? sample.power : '--'}`;
+    const fanText = `風門 ${Number.isFinite(sample.fan) ? sample.fan : '--'}`;
+    const eventText = eventLabel ? `事件 ${eventLabel}` : '';
+    setTooltipContent(tooltip, [timeText, btText, etText, rorText, `${powerText} ${fanText}`, eventText].filter(Boolean));
+    positionTooltipCentered();
+    tooltip.style.opacity = '1';
+  }
+
+  function setTooltipContent(tooltip, items) {
+    tooltip.innerHTML = '';
+    items.forEach((item, idx) => {
+      if (idx > 0) {
+        const separator = document.createElement('span');
+        separator.textContent = '｜';
+        separator.style.opacity = '0.65';
+        separator.style.flex = '0 0 auto';
+        tooltip.appendChild(separator);
+      }
+      const chunk = document.createElement('span');
+      chunk.textContent = item;
+      chunk.style.whiteSpace = 'nowrap';
+      chunk.style.flex = '0 0 auto';
+      tooltip.appendChild(chunk);
+    });
+  }
+
+
+  function positionTooltipCentered() {
+    if (!tooltipEl || !chartContainer) return;
+    const containerWidth = chartContainer.getBoundingClientRect().width;
+    const tooltipWidth = tooltipEl.offsetWidth;
+    const xCenter = (containerWidth - tooltipWidth) / 2;
+    const maxX = Math.max(8, containerWidth - tooltipWidth - 8);
+    const x = Math.max(8, Math.min(xCenter, maxX));
+    tooltipEl.style.left = `${x}px`;
+  }
+
+  function restoreBaseImage(ctx, baseCanvas) {
+    if (!ctx || !baseCanvas) return;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, chartCanvas.width, chartCanvas.height);
+    ctx.drawImage(baseCanvas, 0, 0);
+    ctx.restore();
+  }
+
+  function drawCursorPoint(ctx, x, y, color) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function getTooltip() {
+    if (tooltipEl) return tooltipEl;
+    const containerStyle = window.getComputedStyle(chartContainer);
+    if (containerStyle.position === 'static') {
+      chartContainer.style.position = 'relative';
+    }
+    if (parseFloat(containerStyle.paddingTop) < 40) {
+      chartContainer.style.paddingTop = '40px';
+    }
+    tooltipEl = document.createElement('div');
+    tooltipEl.className = 'cursor-tooltip';
+    tooltipEl.style.position = 'absolute';
+    tooltipEl.style.top = '0';
+    tooltipEl.style.left = '0';
+    tooltipEl.style.right = 'auto';
+    tooltipEl.style.width = 'max-content';
+    tooltipEl.style.transform = 'scale(var(--vv-scale, 1))';
+    tooltipEl.style.transformOrigin = 'top left';
+    tooltipEl.style.willChange = 'transform';
+    tooltipEl.style.zIndex = '3';
+    tooltipEl.style.padding = '6px 10px';
+    tooltipEl.style.boxSizing = 'border-box';
+    tooltipEl.style.background = 'rgba(255,255,255,0.95)';
+    tooltipEl.style.border = '1px solid rgba(15,23,42,0.15)';
+    tooltipEl.style.borderRadius = '8px 8px 0 0';
+    tooltipEl.style.color = '#0f172a';
+    tooltipEl.style.fontFamily = '"Inter", system-ui, sans-serif';
+    tooltipEl.style.fontSize = 'clamp(12px, 3.5vw, 18px)';
+    tooltipEl.style.lineHeight = '1.35';
+    tooltipEl.style.maxWidth = 'calc(100% / var(--vv-scale, 1) - 16px)';
+    tooltipEl.style.maxHeight = '30vh';
+    tooltipEl.style.overflow = 'auto';
+    tooltipEl.style.display = 'flex';
+    tooltipEl.style.flexWrap = 'wrap';
+    tooltipEl.style.gap = '0 6px';
+    tooltipEl.style.whiteSpace = 'normal';
+    tooltipEl.style.wordBreak = 'normal';
+    tooltipEl.style.overflowWrap = 'normal';
+    tooltipEl.style.pointerEvents = 'none';
+    tooltipEl.style.opacity = '0';
+    tooltipEl.style.transition = 'opacity 0.1s ease';
+    chartContainer.appendChild(tooltipEl);
+    return tooltipEl;
+  }
+
+  function findNearestSampleIndex(samples, target) {
+    let lo = 0;
+    let hi = samples.length - 1;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const tMid = samples[mid].t;
+      if (tMid === target) return mid;
+      if (tMid < target) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    const candidates = [];
+    if (lo < samples.length) candidates.push(lo);
+    if (lo - 1 >= 0) candidates.push(lo - 1);
+    if (!candidates.length) return -1;
+    let best = candidates[0];
+    let bestDiff = Math.abs(samples[best].t - target);
+    for (let i = 1; i < candidates.length; i++) {
+      const idx = candidates[i];
+      const diff = Math.abs(samples[idx].t - target);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = idx;
+      }
+    }
+    return best;
+  }
+
+  function clearInteraction() {
+    if (activePointerId !== null && chartCanvas?.hasPointerCapture?.(activePointerId)) {
+      chartCanvas.releasePointerCapture(activePointerId);
+    }
+    activePointerId = null;
+    if (tooltipEl) {
+      tooltipEl.style.opacity = '0';
+      tooltipEl.innerHTML = '';
+    }
+    if (plotState?.baseCanvas) {
+      const ctx = chartCanvas.getContext('2d');
+      restoreBaseImage(ctx, plotState.baseCanvas);
+      plotState.baseCanvas.width = 0;
+      plotState.baseCanvas = null;
+    }
   }
 }

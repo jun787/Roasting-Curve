@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="styles.css">
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js" defer></script>
+  <script src="thermal.js" defer></script>
+  <script src="analysis.js" defer></script>
   <script src="script.js" defer></script>
 </head>
 <body>
@@ -19,8 +21,8 @@
     <section class="card">
       <div class="uploader">
         <label for="file-input" class="button">選擇檔案</label>
-        <input id="file-input" type="file" accept=".zip,.csv" aria-label="上傳烘焙紀錄" />
-        <div class="hint">支援 .csv 或 .zip（會自動挑出首個 CSV；忽略 .rop）。選檔後自動繪圖。</div>
+        <input id="file-input" type="file" multiple accept=".zip,.csv" aria-label="上傳烘焙紀錄" />
+        <div class="hint">支援 .csv 或 .zip（會自動挑出首個 CSV；忽略 .rop）。可多選或追加，選檔後自動繪圖。</div>
         <div class="hint">iPhone 若要選 Google Drive，請先在「檔案 App」啟用 Google Drive。</div>
       </div>
       <label class="ror-setting" for="ror-window" title="調整 RoR 曲線，秒數不會印在圖表上">
@@ -28,25 +30,46 @@
         <input id="ror-window" type="number" inputmode="numeric" min="2" max="300" step="1" value="30"> 秒
       </label>
       <div class="actions">
-        <button id="download" class="button ghost" type="button" disabled>下載 PNG</button>
-        <button id="share" class="button ghost" type="button" disabled>分享 / 儲存</button>
+        <label><input type="checkbox" id="shared"> 統一座標尺度</label>
+        <button class="button ghost" id="clear">全部清除</button>
       </div>
-      <div id="status" role="status" aria-live="polite" class="status">等待上傳檔案…</div>
+      <div id="status" role="status" class="status">等待上傳檔案…</div>
     </section>
-
     <section class="card">
-      <div class="chart-header">
-        <h2>烘焙曲線</h2>
-        <div id="meta" class="meta"></div>
-      </div>
-      <div id="curve-wrap" class="curve-wrap">
-        <canvas id="curve" aria-label="烘焙曲線圖"></canvas>
-      </div>
-      <div class="x-footer">
-        <div id="phase-text" class="phase"></div>
-        <div id="drop-text" class="phase minor"></div>
-      </div>
+      <h2>烘焙曲線</h2>
+      <div id="charts"></div>
+      <template id="batch">
+        <article>
+          <strong></strong>
+          <div class="meta"></div>
+          <div class="curve-wrap"><canvas aria-label="烘焙曲線圖"></canvas></div>
+          <div class="x-footer"><div class="phase"></div><div class="phase minor"></div></div>
+          <div class="actions">
+            <button class="button ghost">下載 PNG</button>
+            <button class="button ghost">分享 / 儲存</button>
+            <button class="button ghost">移除</button>
+          </div>
+          <div role="status"></div>
+        </article>
+      </template>
     </section>
+    <details class="card" id="analysis">
+      <summary>累積熱反應分析</summary>
+      <p class="hint">CTRI 為基準溫度下的等效反應秒數，不代表實際化合物生成量、熟度或品質，亦不預測風味。</p>
+      <details>
+        <summary>進階設定</summary>
+        <div id="params"></div>
+        <button id="reset" class="button ghost">恢復預設值</button>
+        <div id="error" role="alert"></div>
+      </details>
+      <div class="actions">
+        <select id="mode" aria-label="分析模式"><option>個別分析</option><option>批次比較</option></select>
+        <label id="pick" for="choice"></label>
+      </div>
+      <select id="choice"></select>
+      <p class="hint" id="definition"></p>
+      <div id="results"></div>
+    </details>
   </main>
 </body>
 </html>
